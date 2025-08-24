@@ -1192,7 +1192,7 @@ void Triangulation::shortEdgeTagging(const double d)
  Node *n;
  Edge *e;
  FOREACHEDGE(e, n)
-  if (e->length() < d) TAG_SHARPEDGE(e);
+  if (e->length() > d) TAG_SHARPEDGE(e);
   else UNTAG_SHARPEDGE(e);
 }
 

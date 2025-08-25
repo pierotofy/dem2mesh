@@ -242,7 +242,7 @@ void saveFinal(const std::string &filename, int thread, float edgeSwapThreshold)
             tin.eulerUpdate();
             tin.verticalEdgeTagging(edgeSwapThreshold);
             tin.iterativeEdgeSwaps();
-            tin.shortEdgeTagging(1);
+            tin.shortEdgeTagging(0.5);
             tin.iterativeEdgeSwaps();
             tin.removeUnlinkedElements();
             tin.mergeCoincidentEdges();

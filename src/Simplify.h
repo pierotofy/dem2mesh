@@ -284,7 +284,7 @@ namespace Simplify
 {
 	// Global Variables & Strctures
     struct Triangle { int v[3];double err[4];int8_t deleted,dirty;vec3f n; };
-    struct Vertex { vec3f p;int tstart,tcount;SymetricMatrix q;int8_t border;};
+    struct Vertex { vec3f p;int tstart,tcount;SymetricMatrix q;int8_t border,frozen,seam;};
 	struct Ref { int tid,tvertex; };
     std::vector<std::vector<Triangle> *> triangles;
     std::vector<std::vector<Vertex> *> vertices;
@@ -365,8 +365,7 @@ namespace Simplify
 			{
                 Triangle &t=(*triangles[thread])[i];
 				if(t.err[3]>threshold) continue;
-                if(t.deleted == 1) continue;
-                if(t.deleted == -1) continue;
+                if(t.deleted) continue;
 				if(t.dirty) continue;
 
 				loopj(0,3)if(t.err[j]<threshold)
@@ -374,6 +373,14 @@ namespace Simplify
 
                     int i0=t.v[ j     ]; Vertex &v0 = (*vertices[thread])[i0];
                     int i1=t.v[(j+1)%3]; Vertex &v1 = (*vertices[thread])[i1];
+					// Frozen vertices (kept tile seam points) cannot be touched
+					if(v0.frozen || v1.frozen) continue;
+					// Seam vertices may only collapse along their own seam line
+					if(v0.seam || v1.seam){
+						if(v0.seam != v1.seam) continue;
+						if((v0.seam & 1) && v0.p.x != v1.p.x) continue;
+						if((v0.seam & 2) && v0.p.y != v1.p.y) continue;
+					}
 					// Border check
 					if(v0.border != v1.border)  continue;
 
@@ -487,7 +494,7 @@ namespace Simplify
 		{
 			int dst=0;
             loopi(0,triangles[thread]->size())
-            if((*triangles[thread])[i].deleted == 0 || (*triangles[thread])[i].deleted == -1)
+            if(!(*triangles[thread])[i].deleted)
 			{
                 (*triangles[thread])[dst++]=(*triangles[thread])[i];
 			}
@@ -609,7 +616,7 @@ namespace Simplify
             (*vertices[thread])[i].tcount=0;
 		}
         loopi(0,triangles[thread]->size())
-        if((*triangles[thread])[i].deleted == 0 || (*triangles[thread])[i].deleted == -1)
+        if(!(*triangles[thread])[i].deleted)
 		{
             Triangle &t=(*triangles[thread])[i];
             (*triangles[thread])[dst++]=t;
@@ -622,6 +629,8 @@ namespace Simplify
 		{
             (*vertices[thread])[i].tstart=dst;
             (*vertices[thread])[dst].p=(*vertices[thread])[i].p;
+            (*vertices[thread])[dst].frozen=(*vertices[thread])[i].frozen;
+            (*vertices[thread])[dst].seam=(*vertices[thread])[i].seam;
 			dst++;
 		}
         loopi(0,triangles[thread]->size())
@@ -648,9 +657,11 @@ namespace Simplify
 
         SymetricMatrix q = (*vertices[thread])[id_v1].q + (*vertices[thread])[id_v2].q;
         bool   border = (*vertices[thread])[id_v1].border & (*vertices[thread])[id_v2].border;
+        // Seam pairs must collapse onto an endpoint (an exact seam grid position)
+        bool   seam = (*vertices[thread])[id_v1].seam && (*vertices[thread])[id_v2].seam;
 		double error=0;
 		double det = q.det(0, 1, 2, 1, 4, 5, 2, 5, 7);
-		if ( det != 0 && !border )
+		if ( det != 0 && !border && !seam )
 		{
 
 			// q_delta is invertible
@@ -668,7 +679,7 @@ namespace Simplify
 			vec3f p3=(p1+p2)/2;
 			double error1 = vertex_error(q, p1.x,p1.y,p1.z);
 			double error2 = vertex_error(q, p2.x,p2.y,p2.z);
-			double error3 = vertex_error(q, p3.x,p3.y,p3.z);
+			double error3 = seam ? DBL_MAX : vertex_error(q, p3.x,p3.y,p3.z);
 			error = min(error1, min(error2, error3));
 			if (error1 == error) p_result=p1;
 			if (error2 == error) p_result=p2;

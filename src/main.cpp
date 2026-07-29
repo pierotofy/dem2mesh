@@ -20,6 +20,7 @@ along with dem2mesh.  If not, see <https://www.gnu.org/licenses/>.
 #include <fstream>
 #include <sstream>
 #include <cmath>
+#include <algorithm>
 #include <unordered_map>
 #include <omp.h>
 #include "CmdLineParser.h"
@@ -176,10 +177,19 @@ void writeBin(const std::string &filename, int blockWidth, int blockHeight, int 
     unsigned long vsize = Simplify::vertices[thread]->size();
     unsigned long tsize = Simplify::triangles[thread]->size();
 
+    // Seam (frozen) vertices are the only weld candidates during the merge step
+    std::vector<uint32_t> seamIdx;
+    for (unsigned long i = 0; i < vsize; i++){
+        if ((*Simplify::vertices[thread])[i].frozen) seamIdx.push_back(static_cast<uint32_t>(i));
+    }
+    unsigned long ssize = seamIdx.size();
+
     f.write(reinterpret_cast<char *>(&blockWidth), sizeof(blockWidth));
     f.write(reinterpret_cast<char *>(&blockHeight), sizeof(blockHeight));
     f.write(reinterpret_cast<char *>(&vsize), sizeof(vsize));
     f.write(reinterpret_cast<char *>(&tsize), sizeof(tsize));
+    f.write(reinterpret_cast<char *>(&ssize), sizeof(ssize));
+    if (ssize > 0) f.write(reinterpret_cast<char *>(&seamIdx[0]), ssize * sizeof(uint32_t));
 
     PlyPoint p;
     for(Simplify::Vertex &v : *Simplify::vertices[thread]){
@@ -260,6 +270,237 @@ void saveFinal(const std::string &filename, int thread, float edgeSwapThreshold)
     }
 }
 
+const double seamEpsilonPixels = 0.5;
+const int seamMaxSegment = 4096;
+
+#define SEAM_SKIP 0
+#define SEAM_KEEP 1
+#define SEAM_NODATA 2
+#define SEAM_KEEP_FORCED 3
+
+int seamLenX = 0, seamLenY = 0;
+int seamMinSpacing = 2, seamMaxSpacing = 16; // computed
+char *vSeamKeep = nullptr;
+char *hSeamKeep = nullptr;
+
+// Iterative Douglas-Peucker: keeps samples deviating more than epsilon
+void douglasPeucker1D(const float *z, int start, int end, double epsilon, char *keep){
+    std::vector<std::pair<int, int> > stack;
+    stack.push_back(std::make_pair(start, end));
+    while(!stack.empty()){
+        int a = stack.back().first, b = stack.back().second;
+        stack.pop_back();
+        if (b - a < 2) continue;
+
+        double za = z[a], slope = (static_cast<double>(z[b]) - za) / (b - a);
+        double maxDev = epsilon;
+        int maxIdx = -1;
+        for (int i = a + 1; i < b; i++){
+            double dev = fabs(z[i] - (za + slope * (i - a)));
+            if (dev > maxDev){
+                maxDev = dev;
+                maxIdx = i;
+            }
+        }
+
+        if (maxIdx != -1){
+            keep[maxIdx] = 1;
+            stack.push_back(std::make_pair(a, maxIdx));
+            stack.push_back(std::make_pair(maxIdx, b));
+        }
+    }
+}
+
+void simplifySeamProfile(const float *z, int len, bool hasNoData, double nodata,
+                         double epsilon, int forcedStride, char *keep){
+    loopi(0, len) keep[i] = (hasNoData && z[i] == nodata) ? SEAM_NODATA : SEAM_SKIP;
+
+    int i = 0;
+    while (i < len){
+        if (keep[i] == SEAM_NODATA){
+            i++;
+            continue;
+        }
+        int runStart = i;
+        while (i < len && keep[i] != SEAM_NODATA) i++;
+        int runEnd = i - 1;
+
+        keep[runStart] = SEAM_KEEP_FORCED;
+        keep[runEnd] = SEAM_KEEP_FORCED;
+        int segStart = runStart;
+        for (int p = runStart + 1; p <= runEnd; p++){
+            if ((p + 1) % forcedStride == 0 || p - segStart >= seamMaxSegment || p == runEnd){
+                keep[p] = SEAM_KEEP_FORCED;
+                douglasPeucker1D(z, segStart, p, epsilon, keep);
+                segStart = p;
+            }
+        }
+
+        int last = runStart;
+        for (int p = runStart + 1; p <= runEnd; p++){
+            if (keep[p] == SEAM_KEEP && p - last < seamMinSpacing) keep[p] = SEAM_SKIP;
+            else if (keep[p] != SEAM_SKIP) last = p;
+        }
+
+        last = runStart;
+        for (int p = runStart + 1; p <= runEnd; p++){
+            if (keep[p] != SEAM_SKIP){
+                int gap = p - last;
+                if (gap > seamMaxSpacing){
+                    int n = (gap - 1) / seamMaxSpacing;
+                    for (int m = 1; m <= n; m++){
+                        int pos = last + static_cast<int>(static_cast<double>(gap) * m / (n + 1) + 0.5);
+                        if (keep[pos] == SEAM_SKIP) keep[pos] = SEAM_KEEP;
+                    }
+                }
+                last = p;
+            }
+        }
+    }
+
+    loopi(0, len) if (keep[i] == SEAM_KEEP_FORCED) keep[i] = SEAM_KEEP;
+}
+
+BoundingBox extent;
+
+void computeSeamKeepSets(GDALRasterBand *band, bool hasNoData, double nodata, int trianglesPerBlock){
+    double pixelSize = std::min((extent.max.x - extent.min.x) / arr_width,
+                                (extent.max.y - extent.min.y) / arr_height);
+    double epsilon = seamEpsilonPixels * pixelSize;
+
+    // Aim for seam vertex spacing comparable to the expected interior edge length
+    double interiorEdge = sqrt(2.0 * blockSizeX * blockSizeY / std::max(1, trianglesPerBlock));
+    seamMinSpacing = std::min(16, std::max(2, static_cast<int>(interiorEdge * 0.5 + 0.5)));
+    seamMaxSpacing = std::min(256, std::max(16, seamMinSpacing * 8));
+
+    float *profile = new float[std::max(seamLenX, seamLenY)];
+
+    if (subX > 1){
+        vSeamKeep = new char[(subX - 1) * seamLenY];
+        for (int k = 1; k < subX; k++){
+            if (band->RasterIO( GF_Read, k * blockSizeX - 1, 0, 1, seamLenY,
+                                profile, 1, seamLenY, GDT_Float32, 0, 0 ) == CE_Failure){
+                std::cerr << "Cannot access raster data" << std::endl;
+                exit(EXIT_FAILURE);
+            }
+            char *keep = vSeamKeep + (k - 1) * seamLenY;
+            simplifySeamProfile(profile, seamLenY, hasNoData, nodata, epsilon, blockSizeY, keep);
+            int kept = 0;
+            loopi(0, seamLenY) if (keep[i]) kept++;
+        }
+    }
+
+    if (subY > 1){
+        hSeamKeep = new char[(subY - 1) * seamLenX];
+        for (int j = 1; j < subY; j++){
+            if (band->RasterIO( GF_Read, 0, j * blockSizeY - 1, seamLenX, 1,
+                                profile, seamLenX, 1, GDT_Float32, 0, 0 ) == CE_Failure){
+                std::cerr << "Cannot access raster data" << std::endl;
+                exit(EXIT_FAILURE);
+            }
+            char *keep = hSeamKeep + (j - 1) * seamLenX;
+            simplifySeamProfile(profile, seamLenX, hasNoData, nodata, epsilon, blockSizeX, keep);
+            int kept = 0;
+            loopi(0, seamLenX) if (keep[i]) kept++;
+        }
+    }
+
+    delete[] profile;
+}
+
+// Which interior seams (gx, gy) lies on (bit 1: vertical, bit 2: horizontal)
+inline int seamAxis(int gx, int gy){
+    int axis = 0;
+    if (subX > 1 && (gx + 1) % blockSizeX == 0){
+        int k = (gx + 1) / blockSizeX;
+        if (k >= 1 && k <= subX - 1 && gy < seamLenY) axis |= 1;
+    }
+    if (subY > 1 && (gy + 1) % blockSizeY == 0){
+        int j = (gy + 1) / blockSizeY;
+        if (j >= 1 && j <= subY - 1 && gx < seamLenX) axis |= 2;
+    }
+    return axis;
+}
+
+// Whether grid point (gx, gy) is a kept vertex of a tile seam
+inline bool isSeamKept(int gx, int gy){
+    int axis = seamAxis(gx, gy);
+    if ((axis & 1) && vSeamKeep[((gx + 1) / blockSizeX - 1) * seamLenY + gy] == SEAM_KEEP) return true;
+    if ((axis & 2) && hSeamKeep[((gy + 1) / blockSizeY - 1) * seamLenX + gx] == SEAM_KEEP) return true;
+    return false;
+}
+
+// Nearest kept sample to g along a seam; never crosses NoData gaps,
+// ties resolve to the lower index so both adjacent tiles agree
+int nearestKeptOnSeam(const char *keep, int len, int g){
+    if (keep[g] == SEAM_KEEP) return g;
+    int lo = g - 1, hi = g + 1;
+    bool loCheck = keep[g] != SEAM_NODATA, hiCheck = loCheck;
+    while ((loCheck && lo >= 0) || (hiCheck && hi < len)){
+        if (loCheck && lo >= 0){
+            if (keep[lo] == SEAM_NODATA) loCheck = false;
+            else if (keep[lo] == SEAM_KEEP) return lo;
+        }
+        if (hiCheck && hi < len){
+            if (keep[hi] == SEAM_NODATA) hiCheck = false;
+            else if (keep[hi] == SEAM_KEEP) return hi;
+        }
+        lo--; hi++;
+    }
+    return -1;
+}
+
+// Collapses surviving non-kept seam vertices onto their nearest kept seam vertex,
+// so that both sides of every seam end up with identical border polylines
+void finishSeams(int thread){
+    std::vector<Simplify::Vertex> &verts = *Simplify::vertices[thread];
+    std::vector<Simplify::Triangle> &tris = *Simplify::triangles[thread];
+
+    std::unordered_map<long long, int> keptIdx;
+    std::unordered_map<int, int> remap;
+    bool any = false;
+    for (size_t i = 0; i < verts.size(); i++){
+        if (!verts[i].seam) continue;
+        if (verts[i].frozen){
+            long long key = (static_cast<long long>(verts[i].p.x) << 32) | static_cast<long long>(verts[i].p.y);
+            keptIdx[key] = static_cast<int>(i);
+        }else{
+            any = true;
+        }
+    }
+    if (!any) return;
+
+    for (size_t i = 0; i < verts.size(); i++){
+        if (!verts[i].seam || verts[i].frozen) continue;
+        int gx = static_cast<int>(verts[i].p.x);
+        int gy = static_cast<int>(verts[i].p.y);
+
+        int tx = gx, ty = gy;
+        if (verts[i].seam & 1){
+            int target = nearestKeptOnSeam(vSeamKeep + ((gx + 1) / blockSizeX - 1) * seamLenY, seamLenY, gy);
+            if (target == -1) continue;
+            ty = target;
+        }else{
+            int target = nearestKeptOnSeam(hSeamKeep + ((gy + 1) / blockSizeY - 1) * seamLenX, seamLenX, gx);
+            if (target == -1) continue;
+            tx = target;
+        }
+
+        std::unordered_map<long long, int>::iterator it =
+            keptIdx.find((static_cast<long long>(tx) << 32) | static_cast<long long>(ty));
+        if (it != keptIdx.end()) remap[static_cast<int>(i)] = it->second;
+    }
+    if (remap.empty()) return;
+
+    for (size_t i = 0; i < tris.size(); i++){
+        Simplify::Triangle &t = tris[i];
+        loopk(0, 3) if (remap.find(t.v[k]) != remap.end()) t.v[k] = remap[t.v[k]];
+        if (t.v[0] == t.v[1] || t.v[0] == t.v[2] || t.v[1] == t.v[2]) t.deleted = 1;
+    }
+
+    Simplify::compact_mesh(thread);
+}
+
 // Keep track of edge points's vertex IDs
 // During the merge step we need to replace
 // duplicate points with existing point's vertex IDs
@@ -280,7 +521,7 @@ void readBin(const std::string &filename, int blockX, int blockY, int thread){
     std::ifstream f (filename, std::ios::binary);
 
     int blockWidth, blockHeight;
-    unsigned long vcount, tcount;
+    unsigned long vcount, tcount, scount;
     unsigned long voffset = Simplify::vertices[thread]->size();
     float vertices[3];
     uint32_t triangles[3];
@@ -289,6 +530,14 @@ void readBin(const std::string &filename, int blockX, int blockY, int thread){
     f.read(reinterpret_cast<char *>(&blockHeight), sizeof(blockHeight));
     f.read(reinterpret_cast<char *>(&vcount), sizeof(vcount));
     f.read(reinterpret_cast<char *>(&tcount), sizeof(tcount));
+    f.read(reinterpret_cast<char *>(&scount), sizeof(scount));
+
+    std::vector<char> isSeam(vcount, 0);
+    for (unsigned long i = 0; i < scount; i++){
+        uint32_t idx;
+        f.read(reinterpret_cast<char *>(&idx), sizeof(idx));
+        if (idx < vcount) isSeam[idx] = 1;
+    }
 
     int blockXPad = blockWidth - blockSizeX;
     int blockYPad = blockHeight - blockSizeY;
@@ -309,8 +558,8 @@ void readBin(const std::string &filename, int blockX, int blockY, int thread){
         x = static_cast<int>(vertices[0]);
         y = static_cast<int>(vertices[1]);
 
-        // Detect edge points
-        if ((blockX > 0 && x == xOffset) || (blockX < subX - 1 && x == xOffset + blockWidth - 1)){
+        // Detect edge points (only seam vertices are weld candidates)
+        if (isSeam[i] && ((blockX > 0 && x == xOffset) || (blockX < subX - 1 && x == xOffset + blockWidth - 1))){
             if (pointToVertexIdMap[y + (x / blockSizeX) * arr_height] == -1){
                 pointToVertexIdMap[y + (x / blockSizeX) * arr_height] = static_cast<long>(i + voffset);
             }else{
@@ -320,7 +569,7 @@ void readBin(const std::string &filename, int blockX, int blockY, int thread){
             }
         }
 
-        else if ((blockY > 0 && y == yOffset) || (blockY < subY - 1 && y == yOffset + blockHeight - 1)){
+        else if (isSeam[i] && ((blockY > 0 && y == yOffset) || (blockY < subY - 1 && y == yOffset + blockHeight - 1))){
             if (pointToVertexIdMap[ptvidYOffset + x + (y / blockSizeY) * arr_width] == -1){
                 pointToVertexIdMap[ptvidYOffset + x + (y / blockSizeY) * arr_width] = i + voffset;
             }else{
@@ -334,6 +583,8 @@ void readBin(const std::string &filename, int blockX, int blockY, int thread){
         v.p.x = vertices[0];
         v.p.y = vertices[1];
         v.p.z = vertices[2];
+        v.frozen = 0;
+        v.seam = 0;
 
         Simplify::vertices[thread]->push_back(v);
     }
@@ -388,8 +639,6 @@ void transform(const BoundingBox &extent, int thread){
     }
 }
 
-BoundingBox extent;
-
 int main(int argc, char **argv) {
     cmdLineParse( argc-1 , &argv[1] , params );
     if( !InputFile.set || !OutputFile.set ) help(argv[0]);
@@ -402,6 +651,7 @@ int main(int argc, char **argv) {
     if ( !EdgeSwapThreshold.set ) EdgeSwapThreshold.value = -1.0;
 
     Aggressiveness.value = std::min(10, std::max(1, Aggressiveness.value));
+    MaxTileLength.value = std::max(16, MaxTileLength.value);
     logWriter.verbose = Verbose.set;
     logWriter.outputFile = NULL;
     logArgs(params, logWriter);
@@ -462,11 +712,14 @@ int main(int argc, char **argv) {
         logWriter("Splitting area in %d\n", numBlocks);
         logWriter("Block size is %d, %d\n", blockSizeX, blockSizeY);
 
+        seamLenX = subX * blockSizeX;
+        seamLenY = subY * blockSizeY;
+
         logWriter("Concurrency set to %d\n", MaxConcurrency.value);
         Simplify::allocate(MaxConcurrency.value);
         omp_set_num_threads(MaxConcurrency.value);
 
-        int rasterDataBlocks = std::min(MaxConcurrency.value, numBlocks);
+        int rasterDataBlocks = MaxConcurrency.value;
         logWriter("Allocating %d raster data blocks of %d bytes\n", rasterDataBlocks, sizeof(float) * (blockSizeX + 1));
         float *rasterData = new float[rasterDataBlocks * (blockSizeX + 1)];
 
@@ -525,6 +778,12 @@ int main(int argc, char **argv) {
         logWriter("Empty blocks: %d\n", emptyBlocks);
         numBlocks -= emptyBlocks;
 
+        if ((subX > 1 || subY > 1) && numBlocks > 0){
+            int tpb = (MaxVertexCount.value * 2) / numBlocks;
+            if (numBlocks > 1) tpb = tpb * 3 / 2;
+            computeSeamKeepSets(band, hasNoData, nodata, tpb);
+        }
+
         #pragma omp parallel for collapse(2)
         for (int blockX = 0; blockX < subX; blockX++){
             for (int blockY = 0; blockY < subY; blockY++){
@@ -554,6 +813,14 @@ int main(int argc, char **argv) {
                         v.p.y = yOffset + y;
                         v.p.z = (rasterData + t * (blockSizeX + 1))[x];
 
+                        // Kept seam vertices and the extent's four corners are pinned;
+                        // other seam vertices may only be simplified along their seam line
+                        v.seam = seamAxis(xOffset + x, yOffset + y);
+                        v.frozen = isSeamKept(xOffset + x, yOffset + y) ||
+                                   ((xOffset + x == 0 || xOffset + x == seamLenX - 1) &&
+                                    (yOffset + y == 0 || yOffset + y == seamLenY - 1) &&
+                                    (!hasNoData || v.p.z != nodata)) ? 1 : 0;
+
                         Simplify::vertices[t]->push_back(v);
                     }
                 }
@@ -562,19 +829,20 @@ int main(int argc, char **argv) {
                 unsigned int cols = blockSizeX + blockXPad;
                 unsigned int rows = blockSizeY + blockYPad;
 
+                std::vector<Simplify::Vertex> &verts = *Simplify::vertices[t];
+
                 for (unsigned int y = 0; y < rows - 1; y++){
                     for (unsigned int x = 0; x < cols - 1; x++){
                         Simplify::Triangle t1;
                         t1.v[0] = cols * (y + 1) + x;
                         t1.v[1] = cols * y + x + 1;
                         t1.v[2] = cols * y + x;
-                        if (y == 0 || x == 0 || y == rows - 2 || x == cols - 2) t1.deleted = -1; // freeze
-                        else t1.deleted = 0;
+                        t1.deleted = 0;
 
                         if (!hasNoData ||
-                           ((*Simplify::vertices[t])[t1.v[0]].p.z != nodata &&
-                            (*Simplify::vertices[t])[t1.v[1]].p.z != nodata &&
-                            (*Simplify::vertices[t])[t1.v[2]].p.z != nodata)){
+                           (verts[t1.v[0]].p.z != nodata &&
+                            verts[t1.v[1]].p.z != nodata &&
+                            verts[t1.v[2]].p.z != nodata)){
                             Simplify::triangles[t]->push_back(t1);
                         }
 
@@ -582,16 +850,14 @@ int main(int argc, char **argv) {
                         t2.v[0] = cols * (y + 1) + x;
                         t2.v[1] = cols * (y + 1) + x + 1;
                         t2.v[2] = cols * y + x + 1;
-                        if (y == 0 || x == 0 || y == rows - 2 || x == cols - 2) t2.deleted = -1; // freeze
-                        else t2.deleted = 0;
+                        t2.deleted = 0;
 
                         if (!hasNoData ||
-                           ((*Simplify::vertices[t])[t2.v[0]].p.z != nodata &&
-                            (*Simplify::vertices[t])[t2.v[1]].p.z != nodata &&
-                            (*Simplify::vertices[t])[t2.v[2]].p.z != nodata)){
+                           (verts[t2.v[0]].p.z != nodata &&
+                            verts[t2.v[1]].p.z != nodata &&
+                            verts[t2.v[2]].p.z != nodata)){
                             Simplify::triangles[t]->push_back(t2);
                         }
-
                     }
                 }
 
@@ -608,6 +874,7 @@ int main(int argc, char **argv) {
                 logWriter("Sampled %d faces, target is %d\n", static_cast<int>(Simplify::triangles[t]->size()), target_count);
                 // logWriter("Simplifying...\n");
                 simplify(target_count, t);
+                finishSeams(t);
 
                 if (numBlocks <= 1){
                     transform(extent, t);
@@ -624,6 +891,8 @@ int main(int argc, char **argv) {
         }
 
         delete[] rasterData;
+        delete[] vSeamKeep;
+        delete[] hSeamKeep;
         GDALClose(dataset);
 
         if (numBlocks > 1){

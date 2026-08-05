@@ -271,6 +271,7 @@ void saveFinal(const std::string &filename, int thread, float edgeSwapThreshold)
 }
 
 const double seamEpsilonPixels = 0.5;
+const double seamThinEpsilonPixels = 2.0;
 const int seamMaxSegment = 4096;
 
 #define SEAM_SKIP 0
@@ -312,7 +313,7 @@ void douglasPeucker1D(const float *z, int start, int end, double epsilon, char *
 }
 
 void simplifySeamProfile(const float *z, int len, bool hasNoData, double nodata,
-                         double epsilon, int forcedStride, char *keep){
+                         double epsilon, double thinEpsilon, int forcedStride, char *keep){
     loopi(0, len) keep[i] = (hasNoData && z[i] == nodata) ? SEAM_NODATA : SEAM_SKIP;
 
     int i = 0;
@@ -338,8 +339,20 @@ void simplifySeamProfile(const float *z, int len, bool hasNoData, double nodata,
 
         int last = runStart;
         for (int p = runStart + 1; p <= runEnd; p++){
-            if (keep[p] == SEAM_KEEP && p - last < seamMinSpacing) keep[p] = SEAM_SKIP;
-            else if (keep[p] != SEAM_SKIP) last = p;
+            if (keep[p] == SEAM_SKIP) continue;
+            if (keep[p] == SEAM_KEEP && p - last < seamMinSpacing){
+                int next = p + 1;
+                while (next <= runEnd && keep[next] == SEAM_SKIP) next++;
+                // Never thin a discontinuity point: it must be z-close to both
+                // its surviving predecessor and its next kept candidate
+                if (next <= runEnd &&
+                    fabs(z[p] - z[last]) <= thinEpsilon &&
+                    fabs(z[p] - z[next]) <= thinEpsilon){
+                    keep[p] = SEAM_SKIP;
+                    continue;
+                }
+            }
+            last = p;
         }
 
         last = runStart;
@@ -367,6 +380,7 @@ void computeSeamKeepSets(GDALRasterBand *band, bool hasNoData, double nodata, in
     double pixelSize = std::min((extent.max.x - extent.min.x) / arr_width,
                                 (extent.max.y - extent.min.y) / arr_height);
     double epsilon = seamEpsilonPixels * pixelSize;
+    double thinEpsilon = seamThinEpsilonPixels * pixelSize;
 
     // Aim for seam vertex spacing comparable to the expected interior edge length
     double interiorEdge = sqrt(2.0 * blockSizeX * blockSizeY / std::max(1, trianglesPerBlock));
@@ -384,7 +398,7 @@ void computeSeamKeepSets(GDALRasterBand *band, bool hasNoData, double nodata, in
                 exit(EXIT_FAILURE);
             }
             char *keep = vSeamKeep + (k - 1) * seamLenY;
-            simplifySeamProfile(profile, seamLenY, hasNoData, nodata, epsilon, blockSizeY, keep);
+            simplifySeamProfile(profile, seamLenY, hasNoData, nodata, epsilon, thinEpsilon, blockSizeY, keep);
             int kept = 0;
             loopi(0, seamLenY) if (keep[i]) kept++;
         }
@@ -399,7 +413,7 @@ void computeSeamKeepSets(GDALRasterBand *band, bool hasNoData, double nodata, in
                 exit(EXIT_FAILURE);
             }
             char *keep = hSeamKeep + (j - 1) * seamLenX;
-            simplifySeamProfile(profile, seamLenX, hasNoData, nodata, epsilon, blockSizeX, keep);
+            simplifySeamProfile(profile, seamLenX, hasNoData, nodata, epsilon, thinEpsilon, blockSizeX, keep);
             int kept = 0;
             loopi(0, seamLenX) if (keep[i]) kept++;
         }

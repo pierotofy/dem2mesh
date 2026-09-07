@@ -22,6 +22,8 @@ along with dem2mesh.  If not, see <https://www.gnu.org/licenses/>.
 #include <cmath>
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
+#include <iomanip>
 #include <omp.h>
 #include "CmdLineParser.h"
 #include "Logger.h"
@@ -71,7 +73,8 @@ int blockSizeX, blockSizeY;
 
 cmdLineParameter< char* >
     InputFile( "inputFile" ) ,
-    OutputFile( "outputFile" );
+    OutputFile( "outputFile" ) ,
+    Stats( "stats" );
 cmdLineParameter< int >
     MaxVertexCount( "maxVertexCount" ) ,
     MaxTileLength( "maxTileLength" ) ,
@@ -88,6 +91,7 @@ cmdLineReadable* params[] = {
     &InputFile , &OutputFile , 
     &MaxVertexCount , &MaxTileLength, &Aggressiveness, &BandNum, &MaxConcurrency,
     &EdgeSwapThreshold,
+    &Stats,
     &Rtc, &Verbose ,
     NULL
 };
@@ -102,6 +106,7 @@ void help(char *ex){
               << "\t [-" << BandNum.name << " <Band number> (Default: 1)]" << std::endl
               << "\t [-" << MaxConcurrency.name << " <threads> (Default: all cpus)]" << std::endl
               << "\t [-" << EdgeSwapThreshold.name << " <dot product threshold (between 0-1) to perform edge collapses. Performing edge collapses can violate the 2.5D constraints, but leads to better triangles for vertical structures> (Default: disabled)]" << std::endl
+              << "\t [-" << Stats.name << " <path to JSON file where to write statistics (triangle count, average edge length) about the output mesh> (Default: disabled)]" << std::endl
               << "\t [-" << Rtc.name << "]" << std::endl
               << "\t [-" << Verbose.name << "]" << std::endl;
     exit(EXIT_FAILURE);
@@ -128,6 +133,63 @@ BoundingBox getExtent(GDALDataset *dataset){
     double affine[6];
     dataset->GetGeoTransform(affine);
     return BoundingBox(geoLoc(0, dataset->GetRasterYSize(), affine), geoLoc(dataset->GetRasterXSize(), 0, affine));
+}
+
+void writeStats(const std::string &filename, unsigned long triangleCount, double avgEdgeLength){
+    std::ofstream f (filename);
+    if (!f){
+        logWriter("Cannot write stats file %s\n", filename.c_str());
+        return;
+    }
+    f << std::setprecision(10)
+      << "{" << std::endl
+      << "  \"triangle_count\": " << triangleCount << "," << std::endl
+      << "  \"avg_edge_length\": " << avgEdgeLength << std::endl
+      << "}" << std::endl;
+    f.close();
+    logWriter("Wrote stats to %s\n", filename.c_str());
+}
+
+void writeStatsFromSimplify(const std::string &filename, int thread){
+    std::vector<Simplify::Vertex> &vertices = *Simplify::vertices[thread];
+    std::vector<Simplify::Triangle> &triangles = *Simplify::triangles[thread];
+
+    std::unordered_set<uint64_t> seen;
+    seen.reserve(triangles.size() * 2);
+
+    double sum = 0.0;
+    unsigned long edgeCount = 0;
+    for (Simplify::Triangle &t : triangles){
+        for (int k = 0; k < 3; k++){
+            uint32_t a = static_cast<uint32_t>(t.v[k]);
+            uint32_t b = static_cast<uint32_t>(t.v[(k + 1) % 3]);
+            if (a > b) std::swap(a, b);
+            uint64_t key = (static_cast<uint64_t>(a) << 32) | b;
+            if (!seen.insert(key).second) continue;
+
+            const vec3f &p = vertices[a].p;
+            const vec3f &q = vertices[b].p;
+            double dx = p.x - q.x, dy = p.y - q.y, dz = p.z - q.z;
+            sum += sqrt(dx * dx + dy * dy + dz * dz);
+            edgeCount++;
+        }
+    }
+
+    writeStats(filename, triangles.size(), edgeCount > 0 ? sum / edgeCount : 0.0);
+}
+
+void writeStatsFromTin(const std::string &filename, Triangulation &tin){
+    Edge *e;
+    Node *n;
+    double sum = 0.0;
+    unsigned long edgeCount = 0;
+    TIN_FOREACHEDGE(e, n){
+        if (!e->isLinked() || (e->t1 == NULL && e->t2 == NULL)) continue;
+        sum += e->length();
+        edgeCount++;
+    }
+
+    writeStats(filename, tin.T.numels(), edgeCount > 0 ? sum / edgeCount : 0.0);
 }
 
 void writePly(const std::string &filename, int thread){
@@ -216,6 +278,7 @@ void saveFinal(const std::string &filename, int thread, float edgeSwapThreshold)
         logWriter("Writing to file... ");
         writePly(filename, thread);
         logWriter(" done!\n");
+        if (Stats.set) writeStatsFromSimplify(Stats.value, thread);
     }else{
         logWriter("Performing edge collapses...\n");
 
@@ -261,11 +324,13 @@ void saveFinal(const std::string &filename, int thread, float edgeSwapThreshold)
             logWriter("Writing to file... ");
             tin.savePLY(filename.c_str(), false);
             logWriter(" done!\n");
+            if (Stats.set) writeStatsFromTin(Stats.value, tin);
         }catch(const std::runtime_error &e){
             logWriter(e.what());
             logWriter("\nWriting to file... ");
             writePly(filename, thread);
             logWriter(" done!\n");
+            if (Stats.set) writeStatsFromSimplify(Stats.value, thread);
         }
     }
 }
